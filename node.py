@@ -17,6 +17,7 @@ PEERS = [peer.strip() for peer in os.environ["PEERS"].split(",") if peer.strip()
 messages = []
 seen_ids = set()
 lamport_clock = 0
+vector_clock = {NODE_ID: 0}
 lock = threading.Lock()
 
 peer_queues = {peer: Queue() for peer in PEERS}
@@ -100,18 +101,21 @@ class Handler(BaseHTTPRequestHandler):
 
             with lock:
                 lamport_clock += 1
+                vector_clock[NODE_ID] += 1
 
                 message = {
                     "id": str(uuid.uuid4()),
                     "text": text,
                     "from": NODE_ID,
-                    "lamport": lamport_clock
+                    "lamport": lamport_clock,
+                    "vc": dict(vector_clock)
                 }
 
                 messages.append({
                     "text": text,
                     "from": NODE_ID,
-                    "lamport": lamport_clock
+                    "lamport": lamport_clock,
+                    "vc": dict(vector_clock)
                 })
 
                 seen_ids.add(message["id"])
@@ -140,12 +144,18 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 if message_id not in seen_ids:
                     lamport_clock = max(lamport_clock, received_clock) + 1
+                    received_vc = data.get("vc", {})
+                    for node, counter in received_vc.items():
+                        vector_clock[node] = max(vector_clock.get(node, 0), counter)
+                    vector_clock[NODE_ID] += 1
+                    
                     seen_ids.add(message_id)
 
                     messages.append({
                         "text": text,
                         "from": sender,
-                        "lamport": received_clock
+                        "lamport": received_clock,
+                        "vc": dict(received_vc)
                     })
 
             return self.reply(200, {"status": "received"})
