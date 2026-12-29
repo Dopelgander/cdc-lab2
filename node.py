@@ -1,13 +1,10 @@
 
-"""One node. Part 1: Chat with Lamport clocks."""
-
 import json
 import os
 import time
 import uuid
 import threading
 import urllib.request
-import urllib.error
 from queue import Queue
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -16,11 +13,80 @@ PEERS = [peer.strip() for peer in os.environ["PEERS"].split(",") if peer.strip()
 
 messages = []
 seen_ids = set()
+pending_messages = []
+pending_ids = set()
+
 lamport_clock = 0
 vector_clock = {NODE_ID: 0}
-lock = threading.Lock()
 
+lock = threading.RLock()
 peer_queues = {peer: Queue() for peer in PEERS}
+
+
+def get_seen_counts():
+    counts = {}
+
+    for message in messages:
+        sender = message["from"]
+        counts[sender] = counts.get(sender, 0) + 1
+
+    return counts
+
+
+def can_deliver(seen):
+    counts = get_seen_counts()
+
+    for node, required in seen.items():
+        if counts.get(node, 0) < required:
+            return False
+
+    return True
+
+
+def deliver_pending():
+    global lamport_clock
+
+    while True:
+        ready_index = None
+
+        for i, pending in enumerate(pending_messages):
+            if can_deliver(pending.get("seen", {})):
+                ready_index = i
+                break
+
+        if ready_index is None:
+            break
+
+        pending = pending_messages.pop(ready_index)
+        pending_ids.discard(pending["id"])
+
+        if pending["id"] in seen_ids:
+            continue
+
+        sender_vc = pending["vc"]
+
+        lamport_clock = max(
+            lamport_clock,
+            pending["lamport"]
+        ) + 1
+
+        for node, counter in sender_vc.items():
+            vector_clock[node] = max(
+                vector_clock.get(node, 0),
+                counter
+            )
+
+        vector_clock[NODE_ID] += 1
+
+        seen_ids.add(pending["id"])
+
+        messages.append({
+            "text": pending["text"],
+            "from": pending["from"],
+            "lamport": pending["lamport"],
+            "vc": dict(sender_vc),
+            "seen": dict(pending["seen"])
+        })
 
 
 def send_to_peer(peer, message):
@@ -74,7 +140,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def body(self):
         return json.loads(
-            self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}"
+            self.rfile.read(
+                int(self.headers.get("Content-Length", 0))
+            ) or "{}"
         )
 
     def do_GET(self):
@@ -100,6 +168,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "text must be a string"})
 
             with lock:
+                seen = get_seen_counts()
+
                 lamport_clock += 1
                 vector_clock[NODE_ID] += 1
 
@@ -108,14 +178,16 @@ class Handler(BaseHTTPRequestHandler):
                     "text": text,
                     "from": NODE_ID,
                     "lamport": lamport_clock,
-                    "vc": dict(vector_clock)
+                    "vc": dict(vector_clock),
+                    "seen": dict(seen)
                 }
 
                 messages.append({
                     "text": text,
                     "from": NODE_ID,
                     "lamport": lamport_clock,
-                    "vc": dict(vector_clock)
+                    "vc": dict(vector_clock),
+                    "seen": dict(seen)
                 })
 
                 seen_ids.add(message["id"])
@@ -132,31 +204,25 @@ class Handler(BaseHTTPRequestHandler):
             text = data.get("text")
             sender = data.get("from")
             received_clock = data.get("lamport")
+            received_vc = data.get("vc")
+            seen = data.get("seen")
 
             if (
                 not isinstance(message_id, str)
                 or not isinstance(text, str)
                 or not isinstance(sender, str)
                 or not isinstance(received_clock, int)
+                or not isinstance(received_vc, dict)
+                or not isinstance(seen, dict)
             ):
                 return self.reply(400, {"error": "invalid message"})
 
             with lock:
-                if message_id not in seen_ids:
-                    lamport_clock = max(lamport_clock, received_clock) + 1
-                    received_vc = data.get("vc", {})
-                    for node, counter in received_vc.items():
-                        vector_clock[node] = max(vector_clock.get(node, 0), counter)
-                    vector_clock[NODE_ID] += 1
-                    
-                    seen_ids.add(message_id)
+                if message_id not in seen_ids and message_id not in pending_ids:
+                    pending_messages.append(data)
+                    pending_ids.add(message_id)
 
-                    messages.append({
-                        "text": text,
-                        "from": sender,
-                        "lamport": received_clock,
-                        "vc": dict(received_vc)
-                    })
+                deliver_pending()
 
             return self.reply(200, {"status": "received"})
 
